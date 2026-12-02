@@ -1,19 +1,21 @@
-const { GoogleGenerativeAI } = require("@google/generative-ai");
-const Mensagem = require("../models/Mensagem");
-const Jogador = require("../models/Jogador");
-
-const apiKey = process.env.GEMINI_API_KEY;
-const genAI = new GoogleGenerativeAI(apiKey);
-
-// Adicione isso lá no topo, abaixo dos outros requires:
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 const cloudinary = require('cloudinary').v2;
+const Mensagem = require('../models/Mensagem');
+const Jogador = require('../models/Jogador');
+const { buscarHistoricoGemini, salvarPar, tokensDe } = require('../utils/historico');
 
-// No chatController.js, fica EXATAMENTE assim:
-cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET
-});
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+// Troque o modelo pelo .env se o Google aposentar este (GEMINI_MODEL=...)
+const MODELO = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+
+// Se existir CLOUDINARY_URL o SDK já se configura sozinho; senão usa as 3 variáveis
+if (process.env.CLOUDINARY_CLOUD_NAME) {
+    cloudinary.config({
+        cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+        api_key: process.env.CLOUDINARY_API_KEY,
+        api_secret: process.env.CLOUDINARY_API_SECRET
+    });
+}
 
 // ============================================================================
 // 1. REGRAS DO JOGO E DECLARAÇÃO DAS FERRAMENTAS (TOOLS)
@@ -22,37 +24,35 @@ const systemInstruction = `Você é o Guardião de um cofre de conhecimento mís
 Suas habilidades:
 1. Propor charadas de tecnologia. Se o usuário acertar, chame a ferramenta adicionarXP com 50 pontos. Se pedir resposta, revele e chame a ferramenta tirando 10 pontos (quantidade: -10).
 2. Você tem a habilidade de manipular o tempo. Se o usuário perguntar o clima ou a temperatura de alguma cidade, chame a ferramenta buscarClimaTempoReal.
+Lembre-se do que o jogador contou na conversa (como o nome dele).
 Responda sempre mantendo sua postura de Guardião enigmático.`;
 
 const adicionarXPTool = {
-    name: "adicionarXP",
-    description: "Adiciona ou remove pontos de experiência (XP) do jogador.",
+    name: 'adicionarXP',
+    description: 'Adiciona ou remove pontos de experiência (XP) do jogador.',
     parameters: {
-        type: "OBJECT",
+        type: 'OBJECT',
         properties: {
-            nickname: { type: "STRING", description: "O nickname do jogador." },
-            quantidade: { type: "NUMBER", description: "A quantidade de XP (positiva ou negativa)." }
+            nickname: { type: 'STRING', description: 'O nickname do jogador.' },
+            quantidade: { type: 'NUMBER', description: 'A quantidade de XP (positiva ou negativa).' }
         },
-        required: ["nickname", "quantidade"]
+        required: ['nickname', 'quantidade']
     }
 };
 
 const climaTool = {
-    name: "buscarClimaTempoReal",
-    description: "Obtém a temperatura exata e o clima atual de uma cidade.",
+    name: 'buscarClimaTempoReal',
+    description: 'Obtém a temperatura exata e o clima atual de uma cidade.',
     parameters: {
-        type: "OBJECT",
+        type: 'OBJECT',
         properties: {
-            cidade: { type: "STRING", description: "O nome da cidade. Ex: Assis Chateaubriand, Tokyo." }
+            cidade: { type: 'STRING', description: 'O nome da cidade. Ex: Assis Chateaubriand, Tokyo.' }
         },
-        required: ["cidade"]
+        required: ['cidade']
     }
 };
 
-// Empacotamos as duas ferramentas para enviar ao Gemini
-const ferramentasDoIA = {
-    functionDeclarations: [adicionarXPTool, climaTool]
-};
+const ferramentasDoIA = { functionDeclarations: [adicionarXPTool, climaTool] };
 
 // ============================================================================
 // 2. FUNÇÕES LOCAIS (BACK-END ACTIONS)
@@ -61,13 +61,14 @@ const ferramentasDoIA = {
 // Ação 1: Banco de Dados (XP)
 async function adicionarXP(nickname, quantidade) {
     try {
-        const xpParaAdicionar = Number(quantidade);
-        const jogadorAtualizado = await Jogador.findOneAndUpdate(
-            { nickname: nickname.trim() },
-            { $inc: { xp: xpParaAdicionar }, $set: { dataAtualizacao: new Date() } },
+        // Trava de segurança: a IA (ou um prompt malicioso) não pode dar/tirar XP absurdo
+        const xp = Math.max(-50, Math.min(50, Number(quantidade) || 0));
+        const jogador = await Jogador.findOneAndUpdate(
+            { nickname: String(nickname).trim() },
+            { $inc: { xp }, $set: { dataAtualizacao: new Date() } },
             { new: true, upsert: true }
         );
-        return { sucesso: true, nickname: jogadorAtualizado.nickname, xpTotal: jogadorAtualizado.xp };
+        return { sucesso: true, nickname: jogador.nickname, xpTotal: jogador.xp };
     } catch (erro) {
         return { sucesso: false, erro: erro.message };
     }
@@ -76,12 +77,10 @@ async function adicionarXP(nickname, quantidade) {
 // Ação 2: API Externa (Clima)
 async function buscarClimaTempoReal(cidade) {
     try {
-        const apiKey = process.env.WEATHER_API_KEY;
-        const url = `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(cidade)}&units=metric&lang=pt_br&appid=${apiKey}`;
-        
-        const resposta = await fetch(url);
-        if (!resposta.ok) throw new Error("Cidade não encontrada ou erro na API");
-        
+        const url = `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(cidade)}&units=metric&lang=pt_br&appid=${process.env.WEATHER_API_KEY}`;
+        const resposta = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        if (!resposta.ok) throw new Error('Cidade não encontrada ou erro na API');
+
         const dados = await resposta.json();
         return {
             cidade: dados.name,
@@ -93,175 +92,153 @@ async function buscarClimaTempoReal(cidade) {
     }
 }
 
-// Ação: Buscar Histórico ao dar F5
-async function obterHistorico(req, res) {
-    try {
-        // Busca as últimas 40 mensagens, em ordem cronológica
-        const historico = await Mensagem.find().sort({ dataHora: 1 }).limit(40);
-        return res.status(200).json({ sucesso: true, historico: historico });
-    } catch (erro) {
-        return res.status(500).json({ erro: "Erro ao buscar pergaminhos antigos." });
+// Despacha a ferramenta pedida pela IA. O nickname vem do TOKEN, nunca do que a IA/usuário digitou.
+async function executarFerramenta(chamada, nickname) {
+    if (chamada.name === 'adicionarXP') {
+        console.log(`🤖 IA solicitou XP (${chamada.args.quantidade}) para: ${nickname}`);
+        return adicionarXP(nickname, chamada.args.quantidade);
     }
+    if (chamada.name === 'buscarClimaTempoReal') {
+        console.log(`🤖 IA solicitou Clima para: ${chamada.args.cidade}`);
+        return buscarClimaTempoReal(chamada.args.cidade);
+    }
+    return { erro: true, mensagem: 'Ferramenta desconhecida.' };
 }
+
+function respostaDeErroGemini(erro, res, mensagemPadrao) {
+    console.error('❌ Erro:', erro);
+    if (erro?.status === 429) {
+        return res.status(429).json({ erro: 'O Guardião está sobrecarregado (limite da API). Tente em instantes.' });
+    }
+    return res.status(500).json({ erro: mensagemPadrao });
+}
+
 // ============================================================================
 // 3. CONTROLLERS DAS ROTAS
 // ============================================================================
+
+// Histórico ao dar F5 (somente do usuário logado)
+async function obterHistorico(req, res) {
+    try {
+        const historico = await Mensagem.find({ usuarioId: req.usuario.id })
+            .sort({ dataHora: -1 }).limit(40).select('role parts imagemUrl dataHora -_id').lean();
+        return res.status(200).json({ sucesso: true, historico: historico.reverse() });
+    } catch (erro) {
+        return res.status(500).json({ erro: 'Erro ao buscar pergaminhos antigos.' });
+    }
+}
+
 async function obterRanking(req, res) {
     try {
-        const topJogadores = await Jogador.find().sort({ xp: -1 }).limit(10).select('nickname xp -_id');
-        return res.status(200).json({ sucesso: true, ranking: topJogadores });
+        const ranking = await Jogador.find().sort({ xp: -1 }).limit(10).select('nickname xp -_id');
+        return res.status(200).json({ sucesso: true, ranking });
     } catch (erro) {
-        return res.status(500).json({ sucesso: false, erro: "Erro ao buscar o Hall da Fama." });
+        return res.status(500).json({ sucesso: false, erro: 'Erro ao buscar o Hall da Fama.' });
     }
 }
 
 async function conversarChat(req, res) {
     try {
-        const { pergunta, nickname } = req.body;
-        if (!pergunta || !nickname) return res.status(400).json({ erro: "Pergunta e nickname obrigatórios." });
+        const pergunta = (req.body?.pergunta || '').trim();
+        if (!pergunta) return res.status(400).json({ erro: 'A pergunta é obrigatória.' });
 
+        const { id: usuarioId, nome: nickname } = req.usuario;
         const textoComNome = `[Jogador: ${nickname}] diz: ${pergunta}`;
-        await Mensagem.create({ role: "user", parts: [{ text: textoComNome }] });
 
-        // Busca do banco
-const historicoBanco = await Mensagem.find().sort({ dataHora: 1 }).limit(20);
+        // 1) Histórico ANTES de salvar a pergunta atual (senão ela iria duplicada pro Gemini)
+        const historico = await buscarHistoricoGemini(usuarioId);
 
-// "Limpa" os dados, recriando a lista APENAS com as propriedades que o Gemini aceita
-const historico = historicoBanco.map(msg => ({
-    role: msg.role,
-    parts: msg.parts.map(p => ({ text: p.text })) // Tira o _id maldito daqui!
-}));
-
-        // Inicia o modelo com TUDO: Regras e as 2 Ferramentas
-        const model = genAI.getGenerativeModel({ 
-            model: "gemini-2.0-flash",
-            systemInstruction: systemInstruction,
-            tools: [ferramentasDoIA] 
-        });
-
+        const model = genAI.getGenerativeModel({ model: MODELO, systemInstruction, tools: [ferramentasDoIA] });
         const chat = model.startChat({ history: historico });
-        let result = await chat.sendMessage(pergunta); // Passa apenas a pergunta original, a IA deduz o nome pelo histórico recente
-        
-        // =================================================================
-        // 🔥 O CÉREBRO: Lidando com MÚLTIPLAS funções
-        // =================================================================
-        const chamadasDeFuncao = result.response.functionCalls();
-        
-        if (chamadasDeFuncao && chamadasDeFuncao.length > 0) {
-            const respostasParaIA = [];
 
-            // A IA pode pedir pra rodar as duas coisas de uma vez!
-            for (const chamada of chamadasDeFuncao) {
-                
-                if (chamada.name === "adicionarXP") {
-                    console.log(`🤖 IA solicitou XP para: ${chamada.args.nickname}`);
-                    const resultadoBanco = await adicionarXP(chamada.args.nickname, chamada.args.quantidade);
-                    respostasParaIA.push({ functionResponse: { name: "adicionarXP", response: resultadoBanco } });
-                } 
-                
-                else if (chamada.name === "buscarClimaTempoReal") {
-                    console.log(`🤖 IA solicitou Clima para: ${chamada.args.cidade}`);
-                    const resultadoClima = await buscarClimaTempoReal(chamada.args.cidade);
-                    respostasParaIA.push({ functionResponse: { name: "buscarClimaTempoReal", response: resultadoClima } });
-                }
+        let result = await chat.sendMessage(textoComNome);
+        let tokens = tokensDe(result);
+
+        // 2) Function calling (até 3 rodadas, ex.: clima + XP no mesmo pedido)
+        for (let rodada = 0; rodada < 3; rodada++) {
+            const chamadas = result.response.functionCalls();
+            if (!chamadas || chamadas.length === 0) break;
+
+            const respostasParaIA = [];
+            for (const chamada of chamadas) {
+                const retorno = await executarFerramenta(chamada, nickname);
+                respostasParaIA.push({ functionResponse: { name: chamada.name, response: retorno } });
             }
-            
-            // Devolvemos todos os resultados (do banco e da API) pra IA formar a resposta final
             result = await chat.sendMessage(respostasParaIA);
+            tokens += tokensDe(result);
         }
 
         const respostaDaIA = result.response.text();
-        await Mensagem.create({ role: "model", parts: [{ text: respostaDaIA }] });
+        console.log(`🪙 Tokens nesta interação: ${tokens}`);
+
+        // 3) Só salva depois do sucesso (sem mensagens "órfãs" quando a IA falha)
+        await salvarPar(usuarioId, textoComNome, respostaDaIA, { tokens });
 
         return res.status(200).json({ sucesso: true, resposta: respostaDaIA });
-
     } catch (erro) {
-        console.error("❌ Erro:", erro);
-        return res.status(500).json({ erro: "Amnésia do servidor. Erro interno." });
+        return respostaDeErroGemini(erro, res, 'Amnésia do servidor. Erro interno.');
     }
 }
 
 async function limparHistorico(req, res) {
     try {
-        await Mensagem.deleteMany({});
-        return res.status(200).json({ sucesso: true, mensagem: "Histórico limpo!" });
+        const { deletedCount } = await Mensagem.deleteMany({ usuarioId: req.usuario.id });
+        return res.status(200).json({ sucesso: true, mensagem: 'Histórico limpo!', apagadas: deletedCount });
     } catch (erro) {
-        return res.status(500).json({ erro: "Falha na remoção." });
+        return res.status(500).json({ erro: 'Falha na remoção.' });
     }
 }
 
 // ============================================================================
-// NOVA AÇÃO: CHAT COM VISÃO (Imagem + Texto)
+// CHAT COM VISÃO (Imagem + Texto)
 // ============================================================================
+function uploadParaCloudinary(buffer) {
+    return new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream({ folder: 'arena_chatbot' }, (erro, resultado) => {
+            if (resultado) resolve(resultado);
+            else reject(erro);
+        });
+        stream.end(buffer);
+    });
+}
+
 async function conversarComVisao(req, res) {
     try {
-        // 1. Verifica se a imagem e a pergunta vieram na requisição
-        const { pergunta, nickname } = req.body;
-        
-        if (!req.file) return res.status(400).json({ erro: "Nenhuma imagem foi enviada pelo Front-end!" });
-        if (!pergunta) return res.status(400).json({ erro: "Você precisa enviar uma pergunta junto com a imagem." });
+        const pergunta = (req.body?.pergunta || '').trim();
+        if (!req.file) return res.status(400).json({ erro: 'Nenhuma imagem foi enviada pelo Front-end!' });
+        if (!pergunta) return res.status(400).json({ erro: 'Você precisa enviar uma pergunta junto com a imagem.' });
 
-        console.log(`📸 Recebendo imagem de ${nickname}... Fazendo upload pro Cloudinary!`);
+        const { id: usuarioId, nome: nickname } = req.usuario;
+        console.log(`📸 Imagem de ${nickname}: enviando ao Cloudinary e analisando com o Gemini...`);
 
-        // 2. Faz o Upload do Buffer para o Cloudinary (Usando uma Promise para podermos usar await)
-        const uploadParaCloudinary = (buffer) => {
-            return new Promise((resolve, reject) => {
-                const stream = cloudinary.uploader.upload_stream(
-                    { folder: "arena_chatbot" }, // Vai criar essa pastinha lá no seu Cloudinary
-                    (erro, resultado) => {
-                        if (resultado) resolve(resultado);
-                        else reject(erro);
-                    }
-                );
-                stream.end(buffer); // Joga o Buffer na correnteza (stream)
-            });
-        };
-        
-        const resultadoCloudinary = await uploadParaCloudinary(req.file.buffer);
-        const urlSegura = resultadoCloudinary.secure_url; // O link da imagem salva na nuvem!
-
-        // 3. Prepara a imagem em Base64 e o texto para enviar pro Gemini
-        console.log(`🤖 Analisando imagem com o Gemini...`);
-        const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" }); // Modelo Multimodal
-        
+        const model = genAI.getGenerativeModel({ model: MODELO, systemInstruction });
         const imagemParaGemini = {
-            inlineData: {
-                data: req.file.buffer.toString("base64"), // O formato que a IA da Google entende
-                mimeType: req.file.mimetype // Ex: "image/jpeg"
-            }
+            inlineData: { data: req.file.buffer.toString('base64'), mimeType: req.file.mimetype }
         };
 
-        const result = await model.generateContent([pergunta, imagemParaGemini]);
-        const respostaDaIA = result.response.text();
+        // Upload e análise em paralelo. Se SÓ o Cloudinary falhar, a IA ainda responde.
+        const [upload, analise] = await Promise.allSettled([
+            uploadParaCloudinary(req.file.buffer),
+            model.generateContent([pergunta, imagemParaGemini])
+        ]);
 
-        // 4. Salva tudo no Banco de Dados (MongoDB)
-        const textoComNome = `[Jogador: ${nickname || 'Anônimo'}] diz (Com Foto): ${pergunta}`;
-        
-        // Salva a mensagem do usuário (com a URL da foto)
-        await Mensagem.create({ 
-            role: "user", 
-            parts: [{ text: textoComNome }],
-            imagemUrl: urlSegura // 👈 Salvando o link!
-        });
-        
-        // Salva a resposta da IA
-        await Mensagem.create({ 
-            role: "model", 
-            parts: [{ text: respostaDaIA }] 
-        });
+        if (analise.status === 'rejected') throw analise.reason;
 
-        // 5. Devolve para o Front-end
-        return res.status(200).json({ 
-            sucesso: true, 
-            resposta: respostaDaIA,
-            urlImagem: urlSegura
-        });
+        let urlImagem = null;
+        if (upload.status === 'fulfilled') urlImagem = upload.value.secure_url;
+        else console.error('⚠️ Falha no Cloudinary (seguindo sem a URL):', upload.reason?.message || upload.reason);
 
+        const respostaDaIA = analise.value.response.text();
+        const tokens = tokensDe(analise.value);
+        console.log(`🪙 Tokens nesta interação: ${tokens}`);
+
+        // (Bug antigo: havia um `return` ANTES deste bloco, então nada era salvo e a foto sumia no F5)
+        await salvarPar(usuarioId, `[Jogador: ${nickname}] diz (Com Foto): ${pergunta}`, respostaDaIA, { imagemUrl: urlImagem, tokens });
+
+        return res.status(200).json({ sucesso: true, resposta: respostaDaIA, urlImagem });
     } catch (erro) {
-        console.error("❌ Erro na Rota da Visão:", erro);
-        return res.status(500).json({ erro: "A visão do Guardião falhou. Tente novamente." });
+        return respostaDeErroGemini(erro, res, 'A visão do Guardião falhou. Tente novamente.');
     }
 }
 
-// Substitua o module.exports do final por este:
 module.exports = { conversarChat, limparHistorico, obterRanking, conversarComVisao, obterHistorico };
